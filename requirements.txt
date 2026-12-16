@@ -1,0 +1,8 @@
+PyMuPDF 
+pdfplumber 
+pandas 
+openpyxl
+reportlab
+fastapi
+uvicorn
+python-multipart
