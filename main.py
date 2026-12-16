@@ -27,14 +27,8 @@ from export_generators import create_final_choices_pdf, create_final_choices_wor
 # =====================================================
 
 BASE_DIR = Path(__file__).resolve().parent
-OUTPUT_DIR = BASE_DIR / "output"
-
-POSSIBLE_FILES = [
-    "tnea_2026_with_master_districts_updated.csv",
-    "tnea_2026_with_master_districts.csv",
-    "tnea_2026_with_districts.csv",
-    "tnea_2026_with_districts_updated.csv"
-]
+DATA_DIR = BASE_DIR / "data"
+MASTER_FILE = DATA_DIR / "tnea_master_colleges_updated.xlsx"
 
 COMMUNITIES = [
     "OC", "BC", "BCM", "MBC", "SC", "SCA", "ST"
@@ -78,105 +72,91 @@ app.add_middleware(
 
 
 # =====================================================
-# 4. FIND DATASET
+# 4. LOAD MASTER COLLEGE-DISTRICT MAPPING
 # =====================================================
 
-def find_dataset():
 
-    for filename in POSSIBLE_FILES:
+def normalize_college_code(value):
+    """Normalize Excel/PDF college codes without changing internal characters."""
+    if pd.isna(value):
+        return ""
+    code = str(value).strip()
+    code = re.sub(r"\.0$", "", code)
+    return code
 
-        file_path = OUTPUT_DIR / filename
 
-        if file_path.exists():
-            return file_path
+def load_master_colleges():
+    if not MASTER_FILE.exists():
+        raise FileNotFoundError(
+            f"Master college Excel file not found: {MASTER_FILE}. "
+            "Place tnea_master_colleges_updated.xlsx inside the data folder."
+        )
 
-    raise FileNotFoundError(
-        "District-mapped TNEA dataset not found "
-        "inside the output folder."
+    master = pd.read_excel(
+        MASTER_FILE,
+        sheet_name="Self-Financing Colleges",
+        engine="openpyxl",
     )
-
-
-# =====================================================
-# 5. LOAD DATASET
-# =====================================================
-
-def load_dataset():
-
-    file_path = find_dataset()
-
-    df = pd.read_csv(
-        file_path,
-        encoding="utf-8-sig"
-    )
-
-    df.columns = (
-        df.columns
-        .str.strip()
-        .str.lower()
-    )
+    master.columns = master.columns.astype(str).str.strip()
 
     required_columns = [
-        "college_code",
-        "college_name",
-        "branch_code",
-        "branch_name",
-        "district"
+        "College Code",
+        "College Name & Address",
+        "address",
+        "District",
     ]
-
-    missing = [
-        column for column in required_columns
-        if column not in df.columns
-    ]
-
+    missing = [column for column in required_columns if column not in master.columns]
     if missing:
+        raise ValueError(f"Missing columns in master Excel: {missing}")
+
+    master = master.rename(columns={
+        "College Code": "college_code",
+        "College Name & Address": "college_name",
+        "address": "address",
+        "District": "district",
+    })
+
+    master["college_code"] = master["college_code"].apply(normalize_college_code)
+    master["college_name"] = master["college_name"].fillna("").astype(str).str.strip()
+    master["address"] = master["address"].fillna("").astype(str).str.strip()
+    master["district"] = master["district"].fillna("").astype(str).str.strip().str.title()
+
+    master = master[
+        (master["college_code"] != "") & (master["district"] != "")
+    ].copy()
+
+    conflicting = (
+        master.groupby("college_code")["district"].nunique()
+    )
+    conflicting_codes = conflicting[conflicting > 1].index.tolist()
+    if conflicting_codes:
         raise ValueError(
-            f"Missing dataset columns: {missing}"
+            "Conflicting districts found for college codes: "
+            + ", ".join(conflicting_codes[:20])
         )
 
-    for column in required_columns:
-
-        df[column] = (
-            df[column]
-            .fillna("")
-            .astype(str)
-            .str.strip()
-        )
-
-    for community in COMMUNITIES:
-
-        column = community.lower()
-
-        if column not in df.columns:
-            raise ValueError(
-                f"Missing seat column: {community}"
-            )
-
-        df[column] = pd.to_numeric(
-            df[column],
-            errors="coerce"
-        ).fillna(0)
-
-    if "total" in df.columns:
-
-        df["total"] = pd.to_numeric(
-            df["total"],
-            errors="coerce"
-        ).fillna(0)
-
-    return df
+    master = master.drop_duplicates(subset=["college_code"], keep="first")
+    return master
 
 
-# Load dataset once when application starts
 try:
-    df = load_dataset()
-    DATASET_ERROR = None
-    print("TNEA dataset loaded successfully!")
-    print("Total records:", len(df))
-
+    master_df = load_master_colleges()
+    COLLEGE_DISTRICT_LOOKUP = dict(
+        zip(master_df["college_code"], master_df["district"])
+    )
+    MASTER_DATA_ERROR = None
+    print("Master college Excel loaded successfully!")
+    print("College district mappings:", len(COLLEGE_DISTRICT_LOOKUP))
 except Exception as error:
-    df = pd.DataFrame()
-    DATASET_ERROR = str(error)
-    print("Dataset loading error:", error)
+    master_df = pd.DataFrame()
+    COLLEGE_DISTRICT_LOOKUP = {}
+    MASTER_DATA_ERROR = str(error)
+    logger.exception("Master college Excel loading failed")
+
+# Legacy names retained only to avoid breaking any older code that imports them.
+# Recommendations never use a pre-built seat-matrix CSV.
+df = pd.DataFrame()
+DATASET_ERROR = None
 
 
 def cleanup_expired_upload_sessions(now=None):
@@ -204,22 +184,8 @@ def get_upload_session(upload_id):
 
 
 def get_college_district_lookup():
-    if df.empty or "college_code" not in df.columns or "district" not in df.columns:
-        return {}
-
-    college_metadata = df[["college_code", "district"]].copy()
-    college_metadata["college_code"] = (
-        college_metadata["college_code"].fillna("").astype(str).str.strip()
-    )
-    college_metadata["district"] = (
-        college_metadata["district"].fillna("").astype(str).str.strip()
-    )
-    college_metadata = college_metadata[
-        (college_metadata["college_code"] != "")
-        & (college_metadata["district"] != "")
-    ].drop_duplicates(subset=["college_code"], keep="first")
-
-    return dict(zip(college_metadata["college_code"], college_metadata["district"]))
+    """Return the static college-code to district mapping from the master Excel."""
+    return COLLEGE_DISTRICT_LOOKUP.copy()
 
 
 def detect_counselling_stage(context_text):
@@ -415,13 +381,14 @@ async def upload_seat_matrix(file: UploadFile = File(...)):
         upload_df = upload_df.rename(columns={"total": "total"})
         for column in ["college_code", "college_name", "branch_code", "branch_name"]:
             upload_df[column] = upload_df[column].fillna("").astype(str).str.strip()
-        upload_df["college_code"] = upload_df["college_code"].str.replace(r"\.0$", "", regex=True)
+        upload_df["college_code"] = upload_df["college_code"].apply(normalize_college_code)
         for community in COMMUNITIES:
             column = community.lower()
             upload_df[column] = pd.to_numeric(upload_df[column], errors="raise").astype("int64")
         upload_df["total"] = pd.to_numeric(upload_df["total"], errors="raise").astype("int64")
 
         # Districts are static college metadata only; uploaded seat counts remain untouched.
+        check_master_data()
         district_lookup = get_college_district_lookup()
         upload_df["district"] = upload_df["college_code"].map(district_lookup).fillna("")
         unmapped_count = int((upload_df["district"] == "").sum())
@@ -539,15 +506,14 @@ class FinalChoicesExportRequest(BaseModel):
 
 
 # =====================================================
-# 7. DATASET STATUS CHECK
+# 7. MASTER DATA STATUS CHECK
 # =====================================================
 
-def check_dataset():
-
-    if DATASET_ERROR:
+def check_master_data():
+    if MASTER_DATA_ERROR:
         raise HTTPException(
             status_code=500,
-            detail=f"Dataset error: {DATASET_ERROR}"
+            detail=f"Master college data error: {MASTER_DATA_ERROR}",
         )
 
 
@@ -557,21 +523,19 @@ def check_dataset():
 
 @app.get("/")
 def home():
-
     return {
         "message": "Welcome to TNEA SmartPath API",
-        "status": "running"
+        "status": "running",
     }
 
 
 @app.get("/health")
 def health_check():
-
-    check_dataset()
-
+    check_master_data()
     return {
         "status": "healthy",
-        "dataset_records": len(df)
+        "master_college_mappings": len(COLLEGE_DISTRICT_LOOKUP),
+        "master_file": MASTER_FILE.name,
     }
 
 
@@ -581,42 +545,12 @@ def health_check():
 
 @app.get("/api/options")
 def get_options():
-
-    check_dataset()
-
-    districts = sorted(
-        [
-            value
-            for value in df["district"].unique()
-            if value
-        ],
-        key=str.casefold
+    # Student options depend on the exact PDF uploaded in the current session.
+    # The upload endpoint returns those options in its `options` field.
+    raise HTTPException(
+        status_code=409,
+        detail="Upload your TNEA seat-matrix PDF first. Use the options returned by /api/upload-seat-matrix.",
     )
-
-    branches = (
-        df[
-            (df["branch_code"] != "")
-            & (df["branch_name"] != "")
-        ][
-            ["branch_code", "branch_name"]
-        ]
-        .drop_duplicates()
-        .sort_values(
-            ["branch_name", "branch_code"]
-        )
-    )
-
-    branch_list = branches.to_dict(
-        orient="records"
-    )
-
-    return {
-        "communities": COMMUNITIES,
-        "districts": districts,
-        "branches": branch_list,
-        "total_districts": len(districts),
-        "total_branches": len(branch_list)
-    }
 
 
 # =====================================================
