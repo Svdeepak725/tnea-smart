@@ -16,7 +16,7 @@ frontend/dist/
 
 # Generated output
 output/*
-!output/.gitkeep
+!output/tnea_2026_with_master_districts.csv
 
 # Temporary files
 *.log
